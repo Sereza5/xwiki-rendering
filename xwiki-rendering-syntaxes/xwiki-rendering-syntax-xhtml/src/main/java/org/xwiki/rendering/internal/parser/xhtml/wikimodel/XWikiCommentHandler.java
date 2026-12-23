@@ -23,6 +23,8 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Map;
 
+import org.apache.commons.lang3.ArrayUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.xwiki.component.manager.ComponentLookupException;
 import org.xwiki.component.manager.ComponentManager;
 import org.xwiki.rendering.block.XDOM;
@@ -31,6 +33,7 @@ import org.xwiki.rendering.internal.parser.wikimodel.XWikiGeneratorListener;
 import org.xwiki.rendering.internal.parser.xhtml.XHTMLParser;
 import org.xwiki.rendering.listener.MetaData;
 import org.xwiki.rendering.listener.reference.ResourceReference;
+import org.xwiki.rendering.listener.reference.ResourceType;
 import org.xwiki.rendering.parser.ResourceReferenceParser;
 import org.xwiki.rendering.renderer.reference.link.URILabelGenerator;
 import org.xwiki.rendering.wikimodel.WikiParameter;
@@ -59,6 +62,10 @@ import static org.xwiki.rendering.wikimodel.xhtml.impl.TagStack.IGNORE_ALL;
  */
 public class XWikiCommentHandler extends CommentHandler implements XWikiWikiModelHandler
 {
+    private static final String IMAGE_COMMENT_SEPARATOR = "|-|";
+
+    private static final String IMG_FOUND = "imgFound";
+
     private XHTMLParser parser;
 
     private ComponentManager componentManager;
@@ -70,6 +77,12 @@ public class XWikiCommentHandler extends CommentHandler implements XWikiWikiMode
      * need nested comment support.
      */
     private Deque<String> commentContentStack = new ArrayDeque<String>();
+
+    /**
+     * The rules ignoring the content generated for the icon images being parsed (see
+     * {@link #handleImageCommentStart(String, TagStack)}).
+     */
+    private Deque<IgnoreElementRule> iconImageContentRules = new ArrayDeque<>();
 
     /**
      * @since 2.5RC1
@@ -99,7 +112,7 @@ public class XWikiCommentHandler extends CommentHandler implements XWikiWikiMode
             handleLinkCommentStop(stack);
         } else if (!ignoreElements && content.startsWith("startimage:")) {
             handleImageCommentStart(XMLUtils.unescapeXMLComment(content), stack);
-        } else if (!ignoreElements && content.startsWith("stopimage")) {
+        } else if ((!ignoreElements || !this.iconImageContentRules.isEmpty()) && content.startsWith("stopimage")) {
             handleImageCommentStop(stack);
         } else if (content.startsWith(MACRO_START)) {
             this.handleMacroCommentStart(XMLUtils.unescapeXMLComment(content), stack);
@@ -270,7 +283,31 @@ public class XWikiCommentHandler extends CommentHandler implements XWikiWikiMode
     private void handleImageCommentStart(String content, TagStack stack)
     {
         stack.setStackParameter(IS_IN_IMAGE, Boolean.TRUE);
-        this.commentContentStack.push(content.substring("startimage:".length()));
+        String imageComment = content.substring("startimage:".length());
+        this.commentContentStack.push(imageComment);
+
+        // The content generated for an icon image depends on the icon theme and is not necessarily an IMG element:
+        // like for macros, ignore it, except an IMG element which holds the image parameters.
+        String[] tokens = splitImageComment(imageComment);
+        if (tokens.length >= 3 && ResourceType.ICON.getScheme().equals(tokens[1])) {
+            IgnoreElementRule rule = new IgnoreElementRule(XWikiCommentHandler::switchIconImageContentRule, true);
+            stack.pushIgnoreElementRule(rule);
+            this.iconImageContentRules.push(rule);
+        }
+    }
+
+    private static boolean switchIconImageContentRule(IgnoreElementRule rule)
+    {
+        boolean isImageElement = "img".equals(rule.getTagContext().getName());
+        if (isImageElement) {
+            rule.getRuleContext().put(IMG_FOUND, Boolean.TRUE);
+        }
+        return isImageElement;
+    }
+
+    private static String[] splitImageComment(String imageComment)
+    {
+        return StringUtils.splitByWholeSeparatorPreserveAllTokens(imageComment, IMAGE_COMMENT_SEPARATOR);
     }
 
     private void handleImageCommentStop(TagStack stack)
@@ -281,16 +318,35 @@ public class XWikiCommentHandler extends CommentHandler implements XWikiWikiMode
         }
 
         boolean isFreeStandingImage = (Boolean) stack.getStackParameter(IS_FREE_STANDING_IMAGE);
+        WikiParameters imageParams = (WikiParameters) stack.getStackParameter(IMAGE_PARAMETERS);
 
-        ResourceReference imageReference =
-            this.xhtmlMarkerResourceReferenceParser.parse(this.commentContentStack.pop());
+        // The image comment of an icon image can also hold the image parameters: the reference is followed by the
+        // (possibly empty) reference parameters, the freestanding flag and the image parameters.
+        String imageComment = this.commentContentStack.pop();
+        String[] tokens = splitImageComment(imageComment);
+        boolean hasIconImageParameters = tokens.length == 6 && ResourceType.ICON.getScheme().equals(tokens[1]);
+        if (hasIconImageParameters) {
+            imageComment = String.join(IMAGE_COMMENT_SEPARATOR, ArrayUtils.subarray(tokens, 0, 4));
+        }
+        ResourceReference imageReference = this.xhtmlMarkerResourceReferenceParser.parse(imageComment);
 
-        WikiParameters imageParams = WikiParameters.EMPTY;
-        if (!isFreeStandingImage) {
+        if (ResourceType.ICON.equals(imageReference.getType()) && !this.iconImageContentRules.isEmpty()) {
+            stack.popIgnoreElementRule();
+            IgnoreElementRule rule = this.iconImageContentRules.pop();
+            // Without IMG element, the image parameters can only come from the image comment.
+            if (!rule.getRuleContext().containsKey(IMG_FOUND)) {
+                isFreeStandingImage = hasIconImageParameters && Boolean.parseBoolean(tokens[4]);
+                imageParams =
+                    hasIconImageParameters ? WikiParameters.newWikiParameters(tokens[5]) : WikiParameters.EMPTY;
+            }
+        }
+
+        if (isFreeStandingImage) {
+            imageParams = WikiParameters.EMPTY;
+        } else {
             // Remove the ALT attribute if the content has the same value as the original image location
             // This is because the XHTML renderer automatically adds an ALT attribute since it is mandatory
             // in the XHTML specifications.
-            imageParams = (WikiParameters) stack.getStackParameter(IMAGE_PARAMETERS);
             WikiParameter alt = imageParams.getParameter("alt");
             if (alt != null && alt.getValue().equals(computeAltAttributeValue(imageReference))) {
                 imageParams = imageParams.remove("alt");

@@ -27,7 +27,9 @@ import javax.inject.Named;
 import org.xwiki.component.annotation.Component;
 import org.xwiki.component.annotation.InstantiationStrategy;
 import org.xwiki.component.descriptor.ComponentInstantiationStrategy;
+import org.xwiki.rendering.internal.renderer.ParametersPrinter;
 import org.xwiki.rendering.listener.reference.ResourceReference;
+import org.xwiki.rendering.listener.reference.ResourceType;
 import org.xwiki.rendering.renderer.printer.XHTMLWikiPrinter;
 import org.xwiki.rendering.renderer.reference.ResourceReferenceSerializer;
 
@@ -43,6 +45,10 @@ import org.xwiki.rendering.renderer.reference.ResourceReferenceSerializer;
 @InstantiationStrategy(ComponentInstantiationStrategy.PER_LOOKUP)
 public class AnnotatedXHTMLImageRenderer implements XHTMLImageRenderer
 {
+    private static final String COMMENT_SEPARATOR = "|-|";
+
+    private static final ParametersPrinter PARAMETERS_PRINTER = new ParametersPrinter('\\');
+
     /**
      * Used to print Image reference as XHTML comments.
      */
@@ -80,9 +86,29 @@ public class AnnotatedXHTMLImageRenderer implements XHTMLImageRenderer
         // We need to save the image location in XML comment so that it can be reconstructed later on when moving
         // from XHTML to wiki syntax.
         String comment = "startimage:" + this.xhtmlMarkerSerializer.serialize(reference);
+        if (ResourceType.ICON.equals(reference.getType()) && (freestanding || !parameters.isEmpty())) {
+            comment += serializeIconImageParameters(reference, freestanding, parameters);
+        }
 
         getXHTMLWikiPrinter().printXMLComment(comment, true);
         this.defaultImageRenderer.onImage(reference, freestanding, id, parameters);
         getXHTMLWikiPrinter().printXMLComment("stopimage");
+    }
+
+    /**
+     * The XHTML rendered for an icon image depends on the icon theme and is not necessarily an IMG element holding the
+     * image parameters: like for macros, they are saved in the image comment, after the (possibly empty) reference
+     * parameters.
+     */
+    private String serializeIconImageParameters(ResourceReference reference, boolean freestanding,
+        Map<String, String> parameters)
+    {
+        StringBuilder buffer = new StringBuilder();
+        if (reference.getParameters().isEmpty()) {
+            buffer.append(COMMENT_SEPARATOR);
+        }
+        buffer.append(COMMENT_SEPARATOR).append(freestanding);
+        buffer.append(COMMENT_SEPARATOR).append(PARAMETERS_PRINTER.print(parameters));
+        return buffer.toString();
     }
 }
